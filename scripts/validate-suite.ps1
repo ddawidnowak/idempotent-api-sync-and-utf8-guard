@@ -86,7 +86,7 @@ foreach ($httpNode in $HttpNodes) {
   $hasTimeout = ($null -ne $optionsProp) -and ($null -ne $optionsProp.Value) -and ($null -ne $optionsProp.Value.PSObject.Properties['timeout']) -and ($optionsProp.Value.timeout -gt 0)
   $hasErrorOut = ($httpNode.onError -eq 'continueErrorOutput')
   $connObj = $Workflow.connections.PSObject.Properties[$httpNode.name]
-  $hasWiredErr = ($null -ne $connObj) -and ($connObj.Value.main.Count -ge 2) -and ($connObj.Value.main[1].Count -ge 1)
+  $hasWiredErr = ($null -ne $connObj) -and ($null -ne $connObj.Value) -and ($null -ne $connObj.Value.PSObject.Properties['main']) -and (@($connObj.Value.main).Count -ge 2) -and (@($connObj.Value.main[1]).Count -ge 1)
 
   Assert-Check -Name "HTTP node '$($httpNode.name)' auth+retry+timeout+error wired" `
     -Condition ($hasAuth -and $hasRetry -and $hasTimeout -and $hasErrorOut -and $hasWiredErr) `
@@ -110,20 +110,21 @@ Assert-Check -Name 'PL/SQL checks both LENGTH() and LENGTHB()' -Condition (($Sql
 Assert-Check -Name 'PL/SQL escapes all 5 XML entities' -Condition (
   ($SqlRaw -match '&amp;') -and ($SqlRaw -match '&lt;') -and ($SqlRaw -match '&gt;') -and ($SqlRaw -match '&quot;') -and ($SqlRaw -match '&apos;')
 )
-Assert-Check -Name 'PL/SQL avoids raw SUBSTRB() execution calls' -Condition (($SqlRaw -split "`n" | Where-Object { $_ -notmatch '^\s*--' -and $_ -match '\bSUBSTRB\s*\(' }).Count -eq 0)
+$RawSubstrbHits = @($SqlRaw -split "`n" | Where-Object { $_ -notmatch '^\s*--' -and $_ -match '\bSUBSTRB\s*\(' })
+Assert-Check -Name 'PL/SQL avoids raw SUBSTRB() execution calls' -Condition ($RawSubstrbHits.Count -eq 0)
 Assert-Check -Name 'PL/SQL includes anonymous self-test block' -Condition ($SqlRaw -match 'ALL ORACLE UTF-8 XML GUARD TESTS PASSED')
 
 # 4. Secret-hygiene scan across repository text files
 $SecretRegex = '(?i)(sk-[A-Za-z0-9]{16,}|ghp_[A-Za-z0-9]{20,}|AKIA[0-9A-Z]{16}|-----BEGIN (RSA |EC |OPENSSH )?PRIVATE KEY-----)'
-$FilesToScan = Get-ChildItem -Path $RepoRoot -Recurse -File | Where-Object {
+$FilesToScan = @(Get-ChildItem -Path $RepoRoot -Recurse -File | Where-Object {
   $_.FullName -notmatch '[\\/]\.git[\\/]' -and $_.Name -ne 'validate-suite.ps1'
-}
+})
 
-$SecretHits = @()
+$SecretHits = New-Object System.Collections.Generic.List[string]
 foreach ($file in $FilesToScan) {
   $content = Get-Content -LiteralPath $file.FullName -Raw -Encoding UTF8 -ErrorAction SilentlyContinue
   if ($content -and ($content -match $SecretRegex)) {
-    $SecretHits += $file.FullName
+    $SecretHits.Add($file.FullName)
   }
 }
 Assert-Check -Name 'Zero hardcoded credentials or private keys detected' -Condition ($SecretHits.Count -eq 0) -Detail ($SecretHits -join ', ')
@@ -136,8 +137,13 @@ if ($null -eq $NodeCmd) {
   Write-Host "`n--- Running node --test ---" -ForegroundColor Cyan
   Push-Location $RepoRoot
   try {
-    & node --test tests/*.test.mjs
-    Assert-Check -Name 'Node.js test suite (node --test)' -Condition ($LASTEXITCODE -eq 0)
+    $TestFiles = @(Get-ChildItem -Path (Join-Path $RepoRoot 'tests') -Filter '*.test.mjs' | Sort-Object Name | ForEach-Object { $_.FullName })
+    if ($TestFiles.Count -gt 0) {
+      & node --test @TestFiles
+      Assert-Check -Name 'Node.js test suite (node --test)' -Condition ($LASTEXITCODE -eq 0)
+    } else {
+      Assert-Check -Name 'Node.js test suite (node --test)' -Condition $false -Detail 'No *.test.mjs files found in tests/'
+    }
 
     Write-Host "`n--- Running node src/demo.mjs ---" -ForegroundColor Cyan
     & node src/demo.mjs
