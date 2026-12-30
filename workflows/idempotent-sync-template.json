@@ -1,0 +1,800 @@
+{
+  "name": "Sync Acme Corp records with fencing and UTF-8 guard",
+  "description": "Synchronizes pending Acme Corp financial and contract records 1-by-1 to an idempotent OpenAPI endpoint with fencing locks, UTF-8 140-byte XML-safe truncation, HTTP 409 duplicate reconciliation, and HTTP 429 Retry-After backoff. Built as a clean-room reference template for unattended enterprise integrations where partial batch failures, multi-byte XSD overflows, and duplicate submissions must never leave stuck locks or corrupted state.",
+  "active": false,
+  "settings": {
+    "executionOrder": "v1",
+    "timezone": "UTC",
+    "saveDataErrorExecution": "all",
+    "saveDataSuccessExecution": "all",
+    "callerPolicy": "workflowsFromSameOwner"
+  },
+  "tags": [
+    {
+      "name": "integration"
+    },
+    {
+      "name": "idempotency"
+    },
+    {
+      "name": "template"
+    }
+  ],
+  "nodes": [
+    {
+      "id": "a1b2c3d4-0001-4000-8000-000000000001",
+      "name": "Schedule: hourly record sync",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [160, 352],
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "hours",
+              "hoursInterval": 1
+            }
+          ]
+        }
+      },
+      "notes": "Runs hourly in explicit UTC timezone. Upstream pending query and downstream dispatch are fully idempotent for missed-run recovery."
+    },
+    {
+      "id": "a1b2c3d4-0001-4000-8000-000000000002",
+      "name": "Fetch pending Acme records",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [400, 352],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000,
+      "onError": "continueErrorOutput",
+      "parameters": {
+        "method": "GET",
+        "url": "https://api.example.invalid/v1/records",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpBearerAuth",
+        "sendQuery": true,
+        "specifyQuery": "keypair",
+        "queryParameters": {
+          "parameters": [
+            {
+              "name": "status",
+              "value": "PENDING"
+            }
+          ]
+        },
+        "options": {
+          "timeout": 10000
+        }
+      },
+      "credentials": {
+        "httpBearerAuth": {
+          "id": "REPLACE_WITH_CREDENTIAL_ID",
+          "name": "Acme Records API (Bearer Auth)"
+        }
+      },
+      "notes": "Uses httpBearerAuth credential (never hardcoded headers) with 10s timeout and 3x transient retry."
+    },
+    {
+      "id": "a1b2c3d4-0001-4000-8000-000000000003",
+      "name": "Split pending records",
+      "type": "n8n-nodes-base.splitOut",
+      "typeVersion": 1,
+      "position": [640, 352],
+      "parameters": {
+        "fieldToSplitOut": "records",
+        "options": {}
+      },
+      "notes": "Expands the records array into individual items before Loop Over Items so batchSize=1 iterates record by record."
+    },
+    {
+      "id": "a1b2c3d4-0001-4000-8000-000000000004",
+      "name": "Loop over records 1-by-1",
+      "type": "n8n-nodes-base.splitInBatches",
+      "typeVersion": 3,
+      "position": [880, 352],
+      "parameters": {
+        "batchSize": 1,
+        "options": {
+          "reset": false
+        }
+      },
+      "notes": "Explicit 1-by-1 loop required for per-record fencing locks, Retry-After pacing, and isolated failure recovery."
+    },
+    {
+      "id": "a1b2c3d4-0001-4000-8000-000000000005",
+      "name": "Acquire fencing lock",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1136, 448],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000,
+      "onError": "continueErrorOutput",
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.example.invalid/v1/locks/acquire",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpBearerAuth",
+        "sendBody": true,
+        "contentType": "json",
+        "specifyBody": "json",
+        "jsonBody": "={{ {\n  externalId: $('Loop over records 1-by-1').item.json.externalId,\n  workerId: `n8n-exec-${$execution.id}`,\n  ttlMs: 30000\n} }}",
+        "options": {
+          "timeout": 10000
+        }
+      },
+      "credentials": {
+        "httpBearerAuth": {
+          "id": "REPLACE_WITH_CREDENTIAL_ID",
+          "name": "Acme Records API (Bearer Auth)"
+        }
+      },
+      "notes": "Fail-closed lock acquisition returning a monotonically increasing fencingToken. On conflict or outage, routes to Record lock skip without calling dispatch."
+    },
+    {
+      "id": "a1b2c3d4-0001-4000-8000-000000000006",
+      "name": "Truncate UTF-8 XML payload",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [1376, 448],
+      "parameters": {
+        "mode": "runOnceForAllItems",
+        "jsCode": "// Code node justified: exact UTF-8 byte-length accounting via Buffer.byteLength\n// after XML entity escaping across multi-byte code points, consumed by multiple\n// downstream nodes (dispatch, 409 reconcile, 429 retry, and fenced lock commit).\nconst MAX_CHARS = 140;\nconst MAX_BYTES = 140;\nconst XML_MAP = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '\"': '&quot;', \"'\": '&apos;' };\nconst INVALID_XML_CTRL = /[\\u0000-\\u0008\\u000B\\u000C\\u000E-\\u001F\\u007F]/g;\n\nfunction truncateUtf8XmlSafe(rawInput) {\n  const cleaned = String(rawInput ?? '').replace(INVALID_XML_CTRL, '');\n  let value = '';\n  let charLength = 0;\n  let byteLength = 0;\n  let truncated = false;\n\n  for (const ch of cleaned) {\n    const token = XML_MAP[ch] ?? ch;\n    const tokenChars = token.length;\n    const tokenBytes = Buffer.byteLength(token, 'utf8');\n    if (charLength + tokenChars > MAX_CHARS || byteLength + tokenBytes > MAX_BYTES) {\n      truncated = true;\n      break;\n    }\n    value += token;\n    charLength += tokenChars;\n    byteLength += tokenBytes;\n  }\n  return { value, charLength, byteLength, truncated };\n}\n\n// branchIndex=1 reads splitInBatches v3 loop output (branchIndex=0 is the done output)\nconst recordItems = $('Loop over records 1-by-1').all(1);\nconst lockItems = $input.all();\n\nreturn recordItems.map((item, idx) => {\n  const rec = item.json;\n  const lock = lockItems[idx]?.json ?? {};\n  const guarded = truncateUtf8XmlSafe(rec.description);\n  return {\n    json: {\n      externalId: rec.externalId,\n      amount: rec.amount ?? 0,\n      currency: rec.currency ?? 'EUR',\n      fencingToken: lock.fencingToken,\n      idempotencyKey: `acme-sync-${rec.externalId}`,\n      descriptionXml: guarded.value,\n      charLength: guarded.charLength,\n      byteLength: guarded.byteLength,\n      truncated: guarded.truncated,\n    },\n  };\n});"
+      },
+      "notes": "Computes XML-escaped <=140-char and <=140-UTF-8-byte payload using Buffer.byteLength without splitting multi-byte chars or entities; shared across dispatch, reconcile, retry, and commit nodes."
+    },
+    {
+      "id": "a1b2c3d4-0001-4000-8000-000000000007",
+      "name": "Dispatch record to Acme API",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [1616, 448],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000,
+      "onError": "continueErrorOutput",
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.example.invalid/v1/records",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpBearerAuth",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Idempotency-Key",
+              "value": "={{ $('Truncate UTF-8 XML payload').item.json.idempotencyKey }}"
+            },
+            {
+              "name": "X-Fencing-Token",
+              "value": "={{ String($('Truncate UTF-8 XML payload').item.json.fencingToken) }}"
+            }
+          ]
+        },
+        "sendBody": true,
+        "contentType": "json",
+        "specifyBody": "json",
+        "jsonBody": "={{ {\n  externalId: $('Truncate UTF-8 XML payload').item.json.externalId,\n  descriptionXml: $('Truncate UTF-8 XML payload').item.json.descriptionXml,\n  amount: $('Truncate UTF-8 XML payload').item.json.amount,\n  currency: $('Truncate UTF-8 XML payload').item.json.currency\n} }}",
+        "options": {
+          "timeout": 10000,
+          "response": {
+            "response": {
+              "fullResponse": true,
+              "neverError": true,
+              "responseFormat": "json"
+            }
+          }
+        }
+      },
+      "credentials": {
+        "httpBearerAuth": {
+          "id": "REPLACE_WITH_CREDENTIAL_ID",
+          "name": "Acme Records API (Bearer Auth)"
+        }
+      },
+      "notes": "Uses fullResponse + neverError so HTTP 201/409/429 route cleanly in Switch, while transport errors trigger retryOnFail and continueErrorOutput."
+    },
+    {
+      "id": "a1b2c3d4-0001-4000-8000-000000000008",
+      "name": "Route sync response",
+      "type": "n8n-nodes-base.switch",
+      "typeVersion": 3.2,
+      "position": [1856, 448],
+      "parameters": {
+        "mode": "rules",
+        "rules": {
+          "values": [
+            {
+              "renameOutput": true,
+              "outputKey": "Created (201)",
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict",
+                  "version": 2
+                },
+                "combinator": "and",
+                "conditions": [
+                  {
+                    "leftValue": "={{ $('Dispatch record to Acme API').item.json.statusCode }}",
+                    "rightValue": 201,
+                    "operator": {
+                      "type": "number",
+                      "operation": "equals"
+                    }
+                  }
+                ]
+              }
+            },
+            {
+              "renameOutput": true,
+              "outputKey": "Duplicate (409)",
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict",
+                  "version": 2
+                },
+                "combinator": "and",
+                "conditions": [
+                  {
+                    "leftValue": "={{ $('Dispatch record to Acme API').item.json.statusCode }}",
+                    "rightValue": 409,
+                    "operator": {
+                      "type": "number",
+                      "operation": "equals"
+                    }
+                  }
+                ]
+              }
+            },
+            {
+              "renameOutput": true,
+              "outputKey": "Rate limited (429)",
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict",
+                  "version": 2
+                },
+                "combinator": "and",
+                "conditions": [
+                  {
+                    "leftValue": "={{ $('Dispatch record to Acme API').item.json.statusCode }}",
+                    "rightValue": 429,
+                    "operator": {
+                      "type": "number",
+                      "operation": "equals"
+                    }
+                  }
+                ]
+              }
+            }
+          ]
+        },
+        "options": {
+          "fallbackOutput": "extra",
+          "renameFallbackOutput": "Unexpected status"
+        }
+      },
+      "notes": "Named rules for 201, 409, and 429 with explicit fallback output so unmatched status codes never silently drop."
+    },
+    {
+      "id": "a1b2c3d4-0001-4000-8000-000000000009",
+      "name": "Reconcile HTTP 409 duplicate",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [2128, 448],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000,
+      "onError": "continueErrorOutput",
+      "parameters": {
+        "method": "GET",
+        "url": "https://api.example.invalid/v1/records",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpBearerAuth",
+        "sendQuery": true,
+        "specifyQuery": "keypair",
+        "queryParameters": {
+          "parameters": [
+            {
+              "name": "externalId",
+              "value": "={{ $('Truncate UTF-8 XML payload').item.json.externalId }}"
+            }
+          ]
+        },
+        "options": {
+          "timeout": 10000
+        }
+      },
+      "credentials": {
+        "httpBearerAuth": {
+          "id": "REPLACE_WITH_CREDENTIAL_ID",
+          "name": "Acme Records API (Bearer Auth)"
+        }
+      },
+      "notes": "Recovers canonical remote ID after HTTP 409 Conflict so previously created records reconcile cleanly."
+    },
+    {
+      "id": "a1b2c3d4-0001-4000-8000-000000000010",
+      "name": "Wait on HTTP 429 backoff",
+      "type": "n8n-nodes-base.wait",
+      "typeVersion": 1.1,
+      "position": [2128, 640],
+      "parameters": {
+        "resume": "timeInterval",
+        "unit": "seconds",
+        "amount": "={{ (() => {\n  // Honor upstream Retry-After header bounded to [1, 60] seconds\n  const raw = Number($('Dispatch record to Acme API').item.json.headers?.['retry-after'] ?? 5);\n  return Number.isFinite(raw) ? Math.min(Math.max(raw, 1), 60) : 5;\n})() }}"
+      },
+      "notes": "Pauses for upstream Retry-After duration (clamped to 1-60s) before executing bounded idempotent retry."
+    },
+    {
+      "id": "a1b2c3d4-0001-4000-8000-000000000011",
+      "name": "Retry record after 429",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [2368, 640],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000,
+      "onError": "continueErrorOutput",
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.example.invalid/v1/records",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpBearerAuth",
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Idempotency-Key",
+              "value": "={{ $('Truncate UTF-8 XML payload').item.json.idempotencyKey }}"
+            },
+            {
+              "name": "X-Fencing-Token",
+              "value": "={{ String($('Truncate UTF-8 XML payload').item.json.fencingToken) }}"
+            }
+          ]
+        },
+        "sendBody": true,
+        "contentType": "json",
+        "specifyBody": "json",
+        "jsonBody": "={{ {\n  externalId: $('Truncate UTF-8 XML payload').item.json.externalId,\n  descriptionXml: $('Truncate UTF-8 XML payload').item.json.descriptionXml,\n  amount: $('Truncate UTF-8 XML payload').item.json.amount,\n  currency: $('Truncate UTF-8 XML payload').item.json.currency\n} }}",
+        "options": {
+          "timeout": 10000
+        }
+      },
+      "credentials": {
+        "httpBearerAuth": {
+          "id": "REPLACE_WITH_CREDENTIAL_ID",
+          "name": "Acme Records API (Bearer Auth)"
+        }
+      },
+      "notes": "Bounded post-429 retry reusing identical Idempotency-Key and X-Fencing-Token."
+    },
+    {
+      "id": "a1b2c3d4-0001-4000-8000-000000000012",
+      "name": "Commit and release lock",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [2640, 352],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000,
+      "onError": "continueErrorOutput",
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.example.invalid/v1/locks/commit",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpBearerAuth",
+        "sendBody": true,
+        "contentType": "json",
+        "specifyBody": "json",
+        "jsonBody": "={{ (() => {\n  // Resolve canonical remote ID across 201 Created, 409 Reconcile, or 429 Retry branches\n  const base = $('Truncate UTF-8 XML payload').item.json;\n  const remoteId = $json.body?.id ?? $json.id ?? null;\n  return {\n    externalId: base.externalId,\n    fencingToken: base.fencingToken,\n    remoteId,\n    syncedAt: DateTime.now().toISO()\n  };\n})() }}",
+        "options": {
+          "timeout": 10000
+        }
+      },
+      "credentials": {
+        "httpBearerAuth": {
+          "id": "REPLACE_WITH_CREDENTIAL_ID",
+          "name": "Acme Records API (Bearer Auth)"
+        }
+      },
+      "notes": "Atomically verifies fencingToken, records remoteId, and releases the lease."
+    },
+    {
+      "id": "a1b2c3d4-0001-4000-8000-000000000013",
+      "name": "Release lock on failure",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [2640, 880],
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 5000,
+      "onError": "continueErrorOutput",
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.example.invalid/v1/locks/release",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpBearerAuth",
+        "sendBody": true,
+        "contentType": "json",
+        "specifyBody": "json",
+        "jsonBody": "={{ {\n  externalId: $('Truncate UTF-8 XML payload').item.json.externalId,\n  fencingToken: $('Truncate UTF-8 XML payload').item.json.fencingToken,\n  reason: $json.error?.message ?? `HTTP_${$json.statusCode ?? 'UNKNOWN'}`\n} }}",
+        "options": {
+          "timeout": 10000
+        }
+      },
+      "credentials": {
+        "httpBearerAuth": {
+          "id": "REPLACE_WITH_CREDENTIAL_ID",
+          "name": "Acme Records API (Bearer Auth)"
+        }
+      },
+      "notes": "Releases the fencing lock on error paths only if fencingToken still matches, preventing stuck records."
+    },
+    {
+      "id": "a1b2c3d4-0001-4000-8000-000000000014",
+      "name": "Record lock skip",
+      "type": "n8n-nodes-base.noOp",
+      "typeVersion": 1,
+      "position": [1376, 880],
+      "parameters": {},
+      "notes": "Fail-closed skip branch when a record is already locked or lock acquisition fails; resumes pacing so remaining items still execute."
+    },
+    {
+      "id": "a1b2c3d4-0001-4000-8000-000000000015",
+      "name": "Pace next item",
+      "type": "n8n-nodes-base.wait",
+      "typeVersion": 1.1,
+      "position": [2912, 560],
+      "parameters": {
+        "resume": "timeInterval",
+        "unit": "seconds",
+        "amount": 1
+      },
+      "notes": "1-second inter-item pacing window before looping back to Loop over records 1-by-1."
+    },
+    {
+      "id": "a1b2c3d4-0001-4000-8000-000000000016",
+      "name": "Summarize sync batch",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [1136, 176],
+      "executeOnce": true,
+      "parameters": {
+        "mode": "manual",
+        "duplicateItem": false,
+        "includeOtherFields": false,
+        "assignments": {
+          "assignments": [
+            {
+              "id": "sum-1",
+              "name": "executionId",
+              "type": "string",
+              "value": "={{ $execution.id }}"
+            },
+            {
+              "id": "sum-2",
+              "name": "processedItems",
+              "type": "number",
+              "value": "={{ $input.all().length }}"
+            },
+            {
+              "id": "sum-3",
+              "name": "completedAt",
+              "type": "string",
+              "value": "={{ DateTime.now().toISO() }}"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "notes": "Runs executeOnce=true on Loop Over Items done output (main[0]) and whitelists the final summary shape with includeOtherFields=false."
+    },
+    {
+      "id": "a1b2c3d4-0001-4000-8000-000000000017",
+      "name": "Log sync failure alert",
+      "type": "n8n-nodes-base.noOp",
+      "typeVersion": 1,
+      "position": [2912, 960],
+      "parameters": {},
+      "notes": "Wire to Slack/Email/PagerDuty or rely on Workflow Settings -> Error Workflow in production when batch fetch or lock release fails."
+    },
+    {
+      "id": "a1b2c3d4-0001-4000-8000-000000000101",
+      "name": "Note: Setup and production checklist",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [112, 160],
+      "parameters": {
+        "content": "### Setup & Production Checklist\nBind the `Acme Records API (Bearer Auth)` credential (`httpBearerAuth`) and assign a published Error Trigger workflow in Workflow Settings before activating.",
+        "width": 736,
+        "height": 336,
+        "color": 7
+      }
+    },
+    {
+      "id": "a1b2c3d4-0001-4000-8000-000000000102",
+      "name": "Note: Transactional 1-by-1 sync loop",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [1088, 288],
+      "parameters": {
+        "content": "### Transactional 1-by-1 Sync & UTF-8 Guard\nAcquires fencing token, enforces <=140-char & <=140-byte XML escaping, reconciles 409 duplicates, and honors 429 Retry-After.",
+        "width": 1712,
+        "height": 480,
+        "color": 5
+      }
+    },
+    {
+      "id": "a1b2c3d4-0001-4000-8000-000000000103",
+      "name": "Note: Fail-closed error and lock release",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [1328, 800],
+      "parameters": {
+        "content": "### Fail-Closed Error & Lock Release\nEvery fallible HTTP node sets retryOnFail + continueErrorOutput so failed records release fencing locks without stalling the batch.",
+        "width": 1760,
+        "height": 288,
+        "color": 3
+      }
+    }
+  ],
+  "connections": {
+    "Schedule: hourly record sync": {
+      "main": [
+        [
+          {
+            "node": "Fetch pending Acme records",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Fetch pending Acme records": {
+      "main": [
+        [
+          {
+            "node": "Split pending records",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Log sync failure alert",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Split pending records": {
+      "main": [
+        [
+          {
+            "node": "Loop over records 1-by-1",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Loop over records 1-by-1": {
+      "main": [
+        [
+          {
+            "node": "Summarize sync batch",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Acquire fencing lock",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Acquire fencing lock": {
+      "main": [
+        [
+          {
+            "node": "Truncate UTF-8 XML payload",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Record lock skip",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Truncate UTF-8 XML payload": {
+      "main": [
+        [
+          {
+            "node": "Dispatch record to Acme API",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Dispatch record to Acme API": {
+      "main": [
+        [
+          {
+            "node": "Route sync response",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Release lock on failure",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Route sync response": {
+      "main": [
+        [
+          {
+            "node": "Commit and release lock",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Reconcile HTTP 409 duplicate",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Wait on HTTP 429 backoff",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Release lock on failure",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Reconcile HTTP 409 duplicate": {
+      "main": [
+        [
+          {
+            "node": "Commit and release lock",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Release lock on failure",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Wait on HTTP 429 backoff": {
+      "main": [
+        [
+          {
+            "node": "Retry record after 429",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Retry record after 429": {
+      "main": [
+        [
+          {
+            "node": "Commit and release lock",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Release lock on failure",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Commit and release lock": {
+      "main": [
+        [
+          {
+            "node": "Pace next item",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Release lock on failure",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Release lock on failure": {
+      "main": [
+        [
+          {
+            "node": "Pace next item",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Log sync failure alert",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Record lock skip": {
+      "main": [
+        [
+          {
+            "node": "Pace next item",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Pace next item": {
+      "main": [
+        [
+          {
+            "node": "Loop over records 1-by-1",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "pinData": {},
+  "meta": {
+    "templateCredsSetupCompleted": false,
+    "cleanRoomTemplate": true
+  }
+}

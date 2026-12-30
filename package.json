@@ -1,0 +1,27 @@
+{
+  "name": "idempotent-api-sync-and-utf8-guard",
+  "version": "1.0.0",
+  "description": "Clean-room enterprise integration reliability toolkit: transactional 1-by-1 OpenAPI sync with fencing locks, HTTP 409 duplicate reconciliation, HTTP 429 Retry-After backoff, and UTF-8 140-byte XML/XSD-safe truncation (Node.js + Oracle 19c PL/SQL + n8n).",
+  "type": "module",
+  "license": "MIT",
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "scripts": {
+    "test": "node --test tests/*.test.mjs",
+    "demo": "node src/demo.mjs",
+    "lint:workflows": "node --test tests/workflow-structure.test.mjs"
+  },
+  "keywords": [
+    "idempotency",
+    "fencing-tokens",
+    "distributed-locks",
+    "utf8",
+    "xml-escaping",
+    "iso-20022",
+    "oracle-plsql",
+    "n8n",
+    "retry-after",
+    "enterprise-integration"
+  ]
+}
